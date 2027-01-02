@@ -1,4 +1,4 @@
-"""Unit tests for protocol-agnostic EventRouter and AsyncMQTTConsumer router dispatch."""
+"""Unit tests for protocol-agnostic EventRouter and MQTTTransport router dispatch."""
 
 from __future__ import annotations
 
@@ -8,13 +8,13 @@ import aiomqtt
 from pydantic import BaseModel
 
 from oyivolt_mbem.apps.site_service.sync.grpc_forwarder import GrpcOutboundForwarder
-from oyivolt_mbem.core.common.events import (
+from oyivolt_mbem.core.common.schemas import MQTTReadingPayload
+from oyivolt_mbem.core.microservices import (
     EventContext,
     EventRouter,
+    MQTTTransport,
     match_event_pattern,
 )
-from oyivolt_mbem.core.common.mqtt import AsyncMQTTConsumer
-from oyivolt_mbem.core.common.schemas import MQTTReadingPayload
 from oyivolt_mbem.proto import pzem_004t_pb2
 
 
@@ -84,7 +84,7 @@ async def test_mqtt_consumer_dispatches_through_event_router() -> None:
     async def _on_reading(payload: MQTTReadingPayload, ctx: EventContext) -> None:
         received.append((payload.device_id, int(ctx.metadata["qos"])))
 
-    consumer = AsyncMQTTConsumer(router=router, broker_host="localhost")
+    consumer = MQTTTransport(router=router, broker_host="localhost")
     sem = asyncio.Semaphore(1)
     await sem.acquire()
     await consumer._handle_message(

@@ -1,4 +1,4 @@
-"""FastStream & NestJS-inspired EventRouter for protocol-agnostic handlers."""
+"""Declarative EventRouter with DI, middlewares, and Pydantic/Protobuf decoding."""
 
 from __future__ import annotations
 
@@ -8,15 +8,25 @@ import inspect
 import logging
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
-from typing import Any, get_type_hints
+from typing import Any
 
 from google.protobuf.json_format import ParseDict
 from google.protobuf.message import Message as ProtoMessage
 from pydantic import BaseModel, ValidationError
 
-logger = logging.getLogger("oyivolt_mbem.events")
+from oyivolt_mbem.core.microservices.di import (
+    DependencyResolver,
+    is_di_parameter,
+    safe_type_hints,
+    unwrap_annotated,
+)
+
+logger = logging.getLogger("oyivolt_mbem.microservices.events")
 
 EventHandler = Callable[..., Any]
+EventMiddleware = Callable[
+    ["EventContext", Callable[["EventContext"], Awaitable[Any]]], Awaitable[Any]
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -26,6 +36,7 @@ class EventContext:
     pattern: str
     payload: object
     metadata: Mapping[str, Any] = field(default_factory=dict)
+    state: Any = None
 
 
 def match_event_pattern(subscription: str, topic: str) -> bool:
@@ -57,49 +68,62 @@ def match_event_pattern(subscription: str, topic: str) -> bool:
 class _EventRoute:
     pattern: str
     handler: EventHandler
-    param_count: int
-    expects_ctx_only: bool
+    payload_param: str | None
+    ctx_params: tuple[str, ...]
     schema: type[BaseModel] | type[ProtoMessage] | None
+    middlewares: tuple[EventMiddleware, ...] = ()
 
 
-def _resolve_handler_signature(
+def _analyze_handler(
     handler: EventHandler,
     explicit_schema: type[BaseModel] | type[ProtoMessage] | None,
-) -> tuple[int, bool, type[BaseModel] | type[ProtoMessage] | None]:
-    params = list(inspect.signature(handler).parameters.values())
-    param_count = len(params)
-    if param_count == 0:
-        return 0, False, None
+) -> tuple[str | None, tuple[str, ...], type[BaseModel] | type[ProtoMessage] | None]:
+    sig = inspect.signature(handler)
+    hints = safe_type_hints(handler)
 
-    hints: dict[str, Any] = {}
-    with contextlib.suppress(Exception):
-        hints = get_type_hints(handler)
+    payload_param: str | None = None
+    ctx_params: list[str] = []
+    resolved_schema = explicit_schema
 
-    first_name = params[0].name
-    ann = hints.get(first_name, params[0].annotation)
+    for name, param in sig.parameters.items():
+        ann = hints.get(name, param.annotation)
+        if is_di_parameter(param, ann):
+            continue
+        raw_ann = unwrap_annotated(ann)
+        if raw_ann is EventContext:
+            ctx_params.append(name)
+            continue
+        if payload_param is None:
+            payload_param = name
+            if resolved_schema is None and isinstance(raw_ann, type):
+                if issubclass(raw_ann, (BaseModel, ProtoMessage)):
+                    resolved_schema = raw_ann
 
-    if ann is EventContext:
-        return param_count, True, None
-
-    schema = explicit_schema
-    if schema is None and isinstance(ann, type):
-        if issubclass(ann, (BaseModel, ProtoMessage)):
-            schema = ann
-
-    return param_count, False, schema
+    return payload_param, tuple(ctx_params), resolved_schema
 
 
 class EventRouter:
-    """FastAPI/FastStream-style router with NestJS ``@event`` and ``@message`` decorators."""
+    """FastStream/NestJS-style declarative router with DI and middlewares."""
 
-    def __init__(self, *, prefix: str = "") -> None:
+    def __init__(
+        self,
+        *,
+        prefix: str = "",
+        middlewares: list[EventMiddleware] | None = None,
+    ) -> None:
         self.prefix = prefix.strip("/")
         self._routes: list[_EventRoute] = []
+        self._middlewares: list[EventMiddleware] = list(middlewares or [])
 
     @property
     def routes(self) -> tuple[_EventRoute, ...]:
         """Return registered event routes."""
         return tuple(self._routes)
+
+    def middleware(self, fn: EventMiddleware) -> EventMiddleware:
+        """Register a router-level middleware (onion-style)."""
+        self._middlewares.append(fn)
+        return fn
 
     def _full_pattern(self, pattern: str) -> str:
         clean = pattern.lstrip("/")
@@ -114,21 +138,21 @@ class EventRouter:
         *,
         schema: type[BaseModel] | type[ProtoMessage] | None = None,
         replace: bool = False,
+        extra_middlewares: tuple[EventMiddleware, ...] = (),
     ) -> None:
         """Register an event/message handler for ``pattern``."""
         full = self._full_pattern(pattern)
         if replace:
             self._routes = [r for r in self._routes if r.pattern != full]
-        param_count, expects_ctx_only, resolved_schema = _resolve_handler_signature(
-            handler, schema
-        )
+        payload_param, ctx_params, resolved_schema = _analyze_handler(handler, schema)
         self._routes.append(
             _EventRoute(
                 pattern=full,
                 handler=handler,
-                param_count=param_count,
-                expects_ctx_only=expects_ctx_only,
+                payload_param=payload_param,
+                ctx_params=ctx_params,
                 schema=resolved_schema,
+                middlewares=extra_middlewares,
             )
         )
 
@@ -158,14 +182,35 @@ class EventRouter:
         return self.event(pattern, schema=schema, replace=replace)
 
     def include_router(self, router: EventRouter, *, replace: bool = False) -> None:
-        """Mount all routes from a child ``EventRouter``."""
+        """Mount all routes and middlewares from a child ``EventRouter``."""
+        child_mws = tuple(router._middlewares)
         for route in router.routes:
             self.add_route(
                 route.pattern,
                 route.handler,
                 schema=route.schema,
                 replace=replace,
+                extra_middlewares=child_mws + route.middlewares,
             )
+
+    def clone(self, *, remap: Mapping[str, str] | None = None) -> EventRouter:
+        """Return an independent copy of this router, optionally remapping patterns."""
+        copied = EventRouter(prefix="", middlewares=list(self._middlewares))
+        for route in self._routes:
+            pattern = (
+                remap.get(route.pattern, route.pattern) if remap else route.pattern
+            )
+            copied._routes.append(
+                _EventRoute(
+                    pattern=pattern,
+                    handler=route.handler,
+                    payload_param=route.payload_param,
+                    ctx_params=route.ctx_params,
+                    schema=route.schema,
+                    middlewares=route.middlewares,
+                )
+            )
+        return copied
 
     @staticmethod
     def _decode_payload(
@@ -177,7 +222,6 @@ class EventRouter:
             if isinstance(payload, (bytes, bytearray, str)):
                 return schema.model_validate_json(payload)
             return schema.model_validate(payload)
-        # Protobuf Message
         msg = schema()
         if isinstance(payload, (bytes, bytearray)):
             msg.ParseFromString(bytes(payload))
@@ -189,36 +233,75 @@ class EventRouter:
         )
 
     @staticmethod
-    async def _invoke(handler: EventHandler, *args: object) -> object:
-        result: object = handler(*args)
+    async def _invoke(handler: EventHandler, **kwargs: object) -> object:
+        result: object = handler(**kwargs)
         if asyncio.iscoroutine(result) or isinstance(result, Awaitable):
             return await result
         return result
 
+    async def _execute_route(
+        self, route: _EventRoute, ctx: EventContext
+    ) -> tuple[bool, object]:
+        kwargs: dict[str, Any] = {}
+        for ctx_name in route.ctx_params:
+            kwargs[ctx_name] = ctx
+
+        if route.payload_param is not None:
+            arg: object = ctx.payload
+            if route.schema is not None:
+                try:
+                    arg = self._decode_payload(route.schema, ctx.payload)
+                except (ValidationError, ValueError, Exception) as err:
+                    logger.warning(
+                        "Invalid payload for %r (schema=%s): %s",
+                        ctx.pattern,
+                        route.schema.__name__,
+                        err,
+                    )
+                    return False, None
+            kwargs[route.payload_param] = arg
+
+        resolver = DependencyResolver(
+            state=ctx.state,
+            extra_values={EventContext: ctx},
+        )
+        skip = set(kwargs.keys())
+        async with contextlib.AsyncExitStack() as stack:
+            di_kwargs = await resolver.resolve_callable_kwargs(
+                route.handler, stack, skip_params=skip
+            )
+            kwargs.update(di_kwargs)
+            return True, await self._invoke(route.handler, **kwargs)
+
     async def _run_route(
         self, route: _EventRoute, ctx: EventContext
     ) -> tuple[bool, object]:
-        if route.param_count == 0:
-            return True, await self._invoke(route.handler)
-        if route.expects_ctx_only:
-            return True, await self._invoke(route.handler, ctx)
+        middlewares = (*self._middlewares, *route.middlewares)
+        if not middlewares:
+            return await self._execute_route(route, ctx)
 
-        arg: object = ctx.payload
-        if route.schema is not None:
-            try:
-                arg = self._decode_payload(route.schema, ctx.payload)
-            except (ValidationError, ValueError, Exception) as err:
-                logger.warning(
-                    "Invalid payload for %r (schema=%s): %s",
-                    ctx.pattern,
-                    route.schema.__name__,
-                    err,
-                )
-                return False, None
+        ok_flag = True
 
-        if route.param_count == 1:
-            return True, await self._invoke(route.handler, arg)
-        return True, await self._invoke(route.handler, arg, ctx)
+        async def _terminal(final_ctx: EventContext) -> object:
+            nonlocal ok_flag
+            ok_flag, val = await self._execute_route(route, final_ctx)
+            return val
+
+        def _make_step(
+            mw: EventMiddleware,
+            nxt: Callable[[EventContext], Awaitable[Any]],
+        ) -> Callable[[EventContext], Awaitable[Any]]:
+            async def _step(current_ctx: EventContext) -> Any:
+                return await mw(current_ctx, nxt)
+
+            return _step
+
+        call_next: Callable[[EventContext], Awaitable[Any]] = _terminal
+        for mw in reversed(middlewares):
+            call_next = _make_step(mw, call_next)
+
+        result = await call_next(ctx)
+        return ok_flag, result
 
     async def dispatch(self, ctx: EventContext) -> list[object]:
         """Dispatch ``ctx`` to all matching routes."""

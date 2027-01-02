@@ -8,20 +8,22 @@ import json
 import logging
 import time
 from collections import deque
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import grpc
 
 from oyivolt_mbem.core.common.background import run_supervised
 from oyivolt_mbem.core.common.config import DEFAULT_GRPC_CHANNEL_OPTIONS
-from oyivolt_mbem.core.common.events import EventContext, EventRouter
 from oyivolt_mbem.core.common.interceptors import (
     AUTH_HEADER,
     BUILDING_ID_HEADER,
     AuthClientInterceptor,
     RequestIdClientInterceptor,
 )
+from oyivolt_mbem.core.microservices import EventContext, EventRouter
 from oyivolt_mbem.core.storage import TelemetryRepository
 from oyivolt_mbem.proto import pzem_004t_pb2, pzem_004t_pb2_grpc
 
@@ -65,7 +67,12 @@ class GrpcOutboundForwarder:
         self._outbox_batch_size = outbox_batch_size
         self._retry_base_s = retry_base_s
         self._retry_max_s = retry_max_s
-        self.command_router: EventRouter = self._build_default_command_router()
+        self._state_provider: Callable[[], Any] | Any | None = None
+        from oyivolt_mbem.apps.site_service.sync.commands import (
+            router as default_command_router,
+        )
+
+        self.command_router: EventRouter = default_command_router.clone()
         if command_router is not None:
             self.command_router.include_router(command_router, replace=True)
         self._channel: grpc.aio.Channel | None = None
@@ -289,35 +296,18 @@ class GrpcOutboundForwarder:
             log=logger,
         )
 
-    def _build_default_command_router(self) -> EventRouter:
-        router = EventRouter()
+    def bind_state(self, state_provider: Callable[[], Any] | Any) -> None:
+        """Bind an application state object or provider for command DI resolution."""
+        self._state_provider = state_provider
 
-        @router.message("PING")
-        def _on_ping() -> tuple[bool, str]:
-            return True, "PONG"
-
-        @router.message("SET_SAMPLE_INTERVAL")
-        def _on_set_interval(ctx: EventContext) -> tuple[bool, str]:
-            payload = ctx.payload if isinstance(ctx.payload, dict) else {}
-            raw_val = payload.get("interval_s")
-            if isinstance(raw_val, (int, float)) and raw_val > 0:
-                self.sample_interval_s = float(raw_val)
-                logger.info(
-                    "Building %s updated sample_interval_s=%.2f",
-                    self.building_id,
-                    self.sample_interval_s,
-                )
-                return True, f"sample_interval_s set to {self.sample_interval_s}"
-            return False, "invalid interval_s in payload"
-
-        @router.message("THRESHOLD_ALERT")
-        def _on_threshold_alert(ctx: EventContext) -> tuple[bool, str]:
-            logger.warning(
-                "Received THRESHOLD_ALERT from central platform: %s", ctx.payload
+    def _resolve_state(self) -> Any:
+        if self._state_provider is not None:
+            return (
+                self._state_provider()
+                if callable(self._state_provider)
+                else self._state_provider
             )
-            return True, "alert acknowledged"
-
-        return router
+        return SimpleNamespace(forwarder=self, building_id=self.building_id)
 
     async def _handle_command(
         self, cmd: pzem_004t_pb2.BuildingCommand
@@ -349,6 +339,7 @@ class GrpcOutboundForwarder:
                 "building_id": self.building_id,
                 "issued_at_unix_ms": cmd.issued_at_unix_ms,
             },
+            state=self._resolve_state(),
         )
         matched, result = await self.command_router.dispatch_one(ctx)
         if matched:

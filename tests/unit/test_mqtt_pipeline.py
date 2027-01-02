@@ -1,4 +1,4 @@
-"""Unit & pipeline tests for AsyncMQTTConsumer + gRPC streaming."""
+"""Unit & pipeline tests for MQTTTransport + gRPC streaming."""
 
 from __future__ import annotations
 
@@ -12,20 +12,22 @@ import grpc
 import paho.mqtt.client as mqtt
 import pytest
 
+from oyivolt_mbem.apps.central_service.telemetry.grpc_router import (
+    create_telemetry_servicer,
+)
+from oyivolt_mbem.apps.central_service.telemetry.hub import CentralTelemetryHub
 from oyivolt_mbem.apps.mqtt_sensor_node.app import run_sensor_node
-from oyivolt_mbem.core.common.events import EventRouter
-from oyivolt_mbem.core.common.mqtt import AsyncMQTTConsumer
 from oyivolt_mbem.core.common.schemas import MQTTReadingPayload
-from oyivolt_mbem.core.common.servicer import DeviceTelemetryServicer
+from oyivolt_mbem.core.microservices import EventRouter, MQTTTransport
 from oyivolt_mbem.proto import pzem_004t_pb2, pzem_004t_pb2_grpc
 
 
 @pytest.fixture
 async def collector_with_mqtt() -> AsyncGenerator[
-    tuple[DeviceTelemetryServicer, pzem_004t_pb2_grpc.DeviceTelemetryStub, str]
+    tuple[CentralTelemetryHub, pzem_004t_pb2_grpc.DeviceTelemetryStub, str]
 ]:
     server = grpc.aio.server()
-    servicer = DeviceTelemetryServicer()
+    servicer, hub = create_telemetry_servicer()
     pzem_004t_pb2_grpc.add_DeviceTelemetryServicer_to_server(servicer, server)
     port = server.add_insecure_port("127.0.0.1:0")
     await server.start()
@@ -33,7 +35,7 @@ async def collector_with_mqtt() -> AsyncGenerator[
     channel = grpc.aio.insecure_channel(f"127.0.0.1:{port}")
     stub = pzem_004t_pb2_grpc.DeviceTelemetryStub(channel)
     try:
-        yield servicer, stub, f"127.0.0.1:{port}"
+        yield hub, stub, f"127.0.0.1:{port}"
     finally:
         await channel.close()
         await server.stop(grace=0)
@@ -41,10 +43,10 @@ async def collector_with_mqtt() -> AsyncGenerator[
 
 async def test_embedded_mqtt_collector_to_grpc_streaming(
     collector_with_mqtt: tuple[
-        DeviceTelemetryServicer, pzem_004t_pb2_grpc.DeviceTelemetryStub, str
+        CentralTelemetryHub, pzem_004t_pb2_grpc.DeviceTelemetryStub, str
     ],
 ) -> None:
-    """Verifies MQTT messages are ingested by AsyncMQTTConsumer and streamed via gRPC."""
+    """Verifies MQTT messages are ingested by MQTTTransport and streamed via gRPC."""
     servicer, _stub, _target = collector_with_mqtt
 
     active_async_queues: list[asyncio.Queue[aiomqtt.Message]] = []
@@ -119,7 +121,7 @@ async def test_embedded_mqtt_collector_to_grpc_streaming(
         async def _on_reading(payload: MQTTReadingPayload) -> None:
             await servicer.ingest_reading_async(payload.to_proto())
 
-        mqtt_consumer = AsyncMQTTConsumer(
+        mqtt_consumer = MQTTTransport(
             router=mqtt_router,
             broker_host="mock-broker",
             broker_port=1883,
@@ -166,7 +168,7 @@ async def test_embedded_mqtt_collector_to_grpc_streaming(
 
 
 async def test_mqtt_consumer_retries_until_connected() -> None:
-    """Verify AsyncMQTTConsumer retries with tenacity on transient MqttError."""
+    """Verify MQTTTransport retries with tenacity on transient MqttError."""
     attempts = 0
 
     class FlakyAiomqttClient:
@@ -195,9 +197,10 @@ async def test_mqtt_consumer_retries_until_connected() -> None:
             return _gen()
 
     with patch("aiomqtt.Client", side_effect=FlakyAiomqttClient):
-        consumer = AsyncMQTTConsumer(
+        consumer = MQTTTransport(
             router=EventRouter(),
             broker_host="flaky-broker",
+            topic="devices/+/telemetry",
             retry_base_s=0.02,
             retry_max_s=0.05,
         )
@@ -221,7 +224,7 @@ async def test_mqtt_consumer_rejects_invalid_payload() -> None:
     async def _on_reading(payload: MQTTReadingPayload) -> None:
         received.append(payload.device_id)
 
-    consumer = AsyncMQTTConsumer(router=router, broker_host="localhost")
+    consumer = MQTTTransport(router=router, broker_host="localhost")
     sem = asyncio.Semaphore(1)
 
     for raw in (
@@ -247,8 +250,8 @@ async def test_mqtt_consumer_rejects_invalid_payload() -> None:
 
 
 async def test_mqtt_consumer_configures_bounded_queue() -> None:
-    """Verify AsyncMQTTConsumer configures aiomqtt's built-in bounded queue."""
-    consumer = AsyncMQTTConsumer(
+    """Verify MQTTTransport configures aiomqtt's built-in bounded queue."""
+    consumer = MQTTTransport(
         router=EventRouter(),
         broker_host="localhost",
         queue_size=42,
@@ -268,7 +271,7 @@ async def test_mqtt_consumer_worker_isolates_handler_errors() -> None:
             raise RuntimeError("transient db error")
         ingested.append(payload.device_id)
 
-    consumer = AsyncMQTTConsumer(
+    consumer = MQTTTransport(
         router=router,
         broker_host="localhost",
         worker_concurrency=1,

@@ -13,29 +13,32 @@ from asgi_correlation_id import CorrelationIdMiddleware  # type: ignore[import-u
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from oyivolt_mbem.apps.site_service.auth import make_site_auth_router
 from oyivolt_mbem.apps.site_service.config import SiteSettings, settings
 from oyivolt_mbem.apps.site_service.models import SiteUserCacheModel
 from oyivolt_mbem.apps.site_service.repository import SitePostgresRepository
-from oyivolt_mbem.apps.site_service.router import build_site_router
+from oyivolt_mbem.apps.site_service.router import router as site_router
 from oyivolt_mbem.apps.site_service.sync import (
     GrpcOutboundForwarder,
     create_site_scheduler,
 )
-from oyivolt_mbem.apps.site_service.telemetry import ingest_reading
-from oyivolt_mbem.core.common.auth import make_api_auth_dependency
-from oyivolt_mbem.core.common.background import BackgroundServiceManager
+from oyivolt_mbem.apps.site_service.telemetry.events import (
+    DEFAULT_TELEMETRY_TOPIC,
+)
+from oyivolt_mbem.apps.site_service.telemetry.events import (
+    router as default_telemetry_events,
+)
+from oyivolt_mbem.core.common.auth import get_authenticated_user
 from oyivolt_mbem.core.common.errors import register_exception_handlers
-from oyivolt_mbem.core.common.events import EventRouter
-from oyivolt_mbem.core.common.mqtt import AsyncMQTTConsumer
 from oyivolt_mbem.core.common.pubsub import TelemetryPubSubHub
 from oyivolt_mbem.core.common.rate_limit import create_limiter, register_rate_limiting
-from oyivolt_mbem.core.common.schemas import MQTTReadingPayload
 from oyivolt_mbem.core.common.user_store import (
     InMemoryUserStore,
     SqlAlchemyUserStore,
     UserStore,
     bootstrap_admin_user,
 )
+from oyivolt_mbem.core.microservices import MicroserviceRegistry, MQTTTransport
 from oyivolt_mbem.core.storage import (
     InMemoryTelemetryRepository,
     TelemetryRepository,
@@ -80,25 +83,20 @@ def create_app(app_settings: SiteSettings | None = None) -> FastAPI:
             if cfg.central_grpc_target
             else None
         )
-        services = BackgroundServiceManager()
+        registry = MicroserviceRegistry(state_provider=lambda: fastapi_app.state)
         if forwarder is not None:
-            services.register(forwarder)
+            registry.connect(forwarder)
 
-        mqtt_consumer: AsyncMQTTConsumer | None = None
+        mqtt_consumer: MQTTTransport | None = None
         if cfg.mqtt_broker_host:
-            mqtt_router = EventRouter()
-
-            @mqtt_router.event(cfg.mqtt_topic)
-            async def _on_mqtt_telemetry(payload: MQTTReadingPayload) -> None:
-                await ingest_reading(
-                    repo,
-                    forwarder,
-                    hub,
-                    payload.to_proto(),
-                    building_id=cfg.building_id,
+            mqtt_router = (
+                default_telemetry_events
+                if cfg.mqtt_topic == DEFAULT_TELEMETRY_TOPIC
+                else default_telemetry_events.clone(
+                    remap={DEFAULT_TELEMETRY_TOPIC: cfg.mqtt_topic}
                 )
-
-            mqtt_consumer = AsyncMQTTConsumer(
+            )
+            mqtt_consumer = MQTTTransport(
                 router=mqtt_router,
                 broker_host=cfg.mqtt_broker_host,
                 broker_port=cfg.mqtt_broker_port,
@@ -112,16 +110,7 @@ def create_app(app_settings: SiteSettings | None = None) -> FastAPI:
                 ca_cert_path=cfg.mqtt_ca_cert_path,
                 tls_insecure=cfg.mqtt_tls_insecure,
             )
-            services.register(mqtt_consumer)
-
-        await services.start_all()
-
-        scheduler = create_site_scheduler(
-            cfg=cfg,
-            user_store=user_store,
-            forwarder=forwarder,
-        )
-        scheduler.start()
+            registry.connect(mqtt_consumer)
 
         fastapi_app.state.repo = repo
         fastapi_app.state.user_store = user_store
@@ -131,16 +120,25 @@ def create_app(app_settings: SiteSettings | None = None) -> FastAPI:
         fastapi_app.state.hub = hub
         fastapi_app.state.forwarder = forwarder
         fastapi_app.state.mqtt_consumer = mqtt_consumer
-        fastapi_app.state.scheduler = scheduler
         fastapi_app.state.building_id = cfg.building_id
         fastapi_app.state.shutting_down = False
+
+        await registry.start_all()
+
+        scheduler = create_site_scheduler(
+            cfg=cfg,
+            user_store=user_store,
+            forwarder=forwarder,
+        )
+        scheduler.start()
+        fastapi_app.state.scheduler = scheduler
 
         try:
             yield
         finally:
             fastapi_app.state.shutting_down = True
             await scheduler.shutdown(wait=False)
-            await services.stop_all()
+            await registry.stop_all()
             await user_store.close()
             await repo.close()
 
@@ -158,17 +156,21 @@ def create_app(app_settings: SiteSettings | None = None) -> FastAPI:
         allow_headers=["*"],
     )
     fastapi_app.add_middleware(CorrelationIdMiddleware)
+    fastapi_app.state.jwt_secret = cfg.auth_jwt_secret
+    fastapi_app.state.api_auth_token = cfg.api_auth_token
+    fastapi_app.state.auth_token_ttl_s = cfg.auth_token_ttl_s
+    fastapi_app.state.auth_site = "site"
+    fastapi_app.state.building_id = cfg.building_id
     limiter = create_limiter()
     register_exception_handlers(fastapi_app)
     register_rate_limiting(fastapi_app, limiter)
-    auth_dep = make_api_auth_dependency(
-        cfg.api_auth_token,
-        jwt_secret=cfg.auth_jwt_secret,
-        site="site",
-        building_id=cfg.building_id,
-    )
+    fastapi_app.include_router(site_router)
     fastapi_app.include_router(
-        build_site_router(auth_dep, building_id=cfg.building_id, limiter=limiter)
+        make_site_auth_router(
+            auth_dep=get_authenticated_user,
+            building_id=cfg.building_id,
+            limiter=limiter,
+        )
     )
 
     return fastapi_app

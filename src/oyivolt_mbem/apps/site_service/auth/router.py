@@ -13,7 +13,7 @@ from oyivolt_mbem.core.common.auth_router import make_auth_router
 
 def make_site_auth_router(
     *,
-    auth_dep: Callable[[str | None, str | None], AuthenticatedUser],
+    auth_dep: Callable[..., AuthenticatedUser],
     building_id: str,
     limiter: Limiter | None = None,
 ) -> APIRouter:

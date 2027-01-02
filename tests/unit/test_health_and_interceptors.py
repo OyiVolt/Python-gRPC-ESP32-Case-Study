@@ -5,20 +5,21 @@
 from __future__ import annotations
 
 from collections.abc import AsyncGenerator
-from typing import override
 
 import grpc
 import pytest
 from grpc_health.v1 import health, health_pb2, health_pb2_grpc
 
-from oyivolt_mbem.core.common.events import EventRouter
+from oyivolt_mbem.apps.central_service.telemetry.grpc_router import (
+    create_telemetry_servicer,
+)
+from oyivolt_mbem.apps.central_service.telemetry.hub import CentralTelemetryHub
 from oyivolt_mbem.core.common.interceptors import (
     RequestIdClientInterceptor,
     ServerLoggingAndRecoveryInterceptor,
 )
-from oyivolt_mbem.core.common.mqtt import AsyncMQTTConsumer
-from oyivolt_mbem.core.common.servicer import DeviceTelemetryServicer
 from oyivolt_mbem.core.device.pzem_004t import PZEM004TDevice
+from oyivolt_mbem.core.microservices import EventRouter, MQTTTransport
 from oyivolt_mbem.core.storage import InMemoryTelemetryRepository
 from oyivolt_mbem.proto import pzem_004t_pb2, pzem_004t_pb2_grpc
 
@@ -26,14 +27,14 @@ from oyivolt_mbem.proto import pzem_004t_pb2, pzem_004t_pb2_grpc
 @pytest.fixture
 async def health_and_interceptors_env() -> AsyncGenerator[
     tuple[
-        DeviceTelemetryServicer,
+        CentralTelemetryHub,
         pzem_004t_pb2_grpc.DeviceTelemetryStub,
         health_pb2_grpc.HealthStub,
         str,
     ]
 ]:
     server = grpc.aio.server(interceptors=[ServerLoggingAndRecoveryInterceptor()])
-    servicer = DeviceTelemetryServicer()
+    servicer, hub = create_telemetry_servicer()
     health_servicer = health.HealthServicer()
 
     pzem_004t_pb2_grpc.add_DeviceTelemetryServicer_to_server(servicer, server)
@@ -54,7 +55,7 @@ async def health_and_interceptors_env() -> AsyncGenerator[
     health_stub = health_pb2_grpc.HealthStub(channel)
 
     try:
-        yield servicer, stub, health_stub, service_name
+        yield hub, stub, health_stub, service_name
     finally:
         await channel.close()
         await server.stop(grace=0)
@@ -62,7 +63,7 @@ async def health_and_interceptors_env() -> AsyncGenerator[
 
 async def test_health_check_returns_serving(
     health_and_interceptors_env: tuple[
-        DeviceTelemetryServicer,
+        CentralTelemetryHub,
         pzem_004t_pb2_grpc.DeviceTelemetryStub,
         health_pb2_grpc.HealthStub,
         str,
@@ -75,7 +76,7 @@ async def test_health_check_returns_serving(
 
 async def test_health_check_unknown_service_returns_not_found(
     health_and_interceptors_env: tuple[
-        DeviceTelemetryServicer,
+        CentralTelemetryHub,
         pzem_004t_pb2_grpc.DeviceTelemetryStub,
         health_pb2_grpc.HealthStub,
         str,
@@ -91,7 +92,7 @@ async def test_health_check_unknown_service_returns_not_found(
 
 async def test_streaming_call_with_client_and_server_interceptors(
     health_and_interceptors_env: tuple[
-        DeviceTelemetryServicer,
+        CentralTelemetryHub,
         pzem_004t_pb2_grpc.DeviceTelemetryStub,
         health_pb2_grpc.HealthStub,
         str,
@@ -115,7 +116,7 @@ async def test_streaming_call_with_client_and_server_interceptors(
 
 def test_mqtt_consumer_status_tracking() -> None:
     transitions: list[bool] = []
-    consumer = AsyncMQTTConsumer(
+    consumer = MQTTTransport(
         router=EventRouter(),
         broker_host="localhost",
         on_status_change=transitions.append,
@@ -129,19 +130,23 @@ def test_mqtt_consumer_status_tracking() -> None:
 
 
 async def test_server_interceptor_recovers_unexpected_exception() -> None:
-    class FailingServicer(DeviceTelemetryServicer):
-        @override
-        async def ReportReadings(
-            self,
-            request_iterator: grpc.aio.AsyncIterable[pzem_004t_pb2.ReadingReport],
-            context: grpc.aio.ServicerContext[
-                pzem_004t_pb2.ReadingReport, pzem_004t_pb2.BatchSummary
-            ],
-        ) -> pzem_004t_pb2.BatchSummary:
-            raise RuntimeError("boom")
+    from oyivolt_mbem.core.microservices import GrpcRouter
+
+    failing_router = GrpcRouter(
+        service=pzem_004t_pb2_grpc.DeviceTelemetryServicer,
+        add_to_server=pzem_004t_pb2_grpc.add_DeviceTelemetryServicer_to_server,
+    )
+
+    @failing_router.stream_unary("ReportReadings")
+    async def _fail(
+        request_iterator: grpc.aio.AsyncIterable[pzem_004t_pb2.ReadingReport],
+    ) -> pzem_004t_pb2.BatchSummary:
+        raise RuntimeError("boom")
 
     server = grpc.aio.server(interceptors=[ServerLoggingAndRecoveryInterceptor()])
-    pzem_004t_pb2_grpc.add_DeviceTelemetryServicer_to_server(FailingServicer(), server)
+    pzem_004t_pb2_grpc.add_DeviceTelemetryServicer_to_server(
+        failing_router.build_servicer(), server
+    )
     port = server.add_insecure_port("127.0.0.1:0")
     await server.start()
     channel = grpc.aio.insecure_channel(f"127.0.0.1:{port}")

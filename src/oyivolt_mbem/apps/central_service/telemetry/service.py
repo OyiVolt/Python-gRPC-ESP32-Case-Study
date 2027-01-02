@@ -5,11 +5,11 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterable
 
+from oyivolt_mbem.apps.central_service.telemetry.hub import CentralTelemetryHub
 from oyivolt_mbem.apps.central_service.telemetry.schemas import (
     ReadingPayload,
     TelemetrySummaryResponse,
 )
-from oyivolt_mbem.core.common.servicer import DeviceTelemetryServicer
 from oyivolt_mbem.core.storage import TelemetryRepository
 
 
@@ -53,7 +53,7 @@ async def get_summary(
 
 
 async def stream_live_telemetry(
-    servicer: DeviceTelemetryServicer,
+    servicer: CentralTelemetryHub,
     *,
     device_id: str = "*",
     building_id: str | None = None,

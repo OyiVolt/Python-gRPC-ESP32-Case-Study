@@ -11,7 +11,7 @@ from collections.abc import Callable
 from typing import Annotated, Literal
 
 import jwt
-from fastapi import Depends, Header, HTTPException
+from fastapi import Depends, Header, HTTPException, Request
 from jwt import InvalidTokenError
 from pydantic import BaseModel, Field
 
@@ -115,6 +115,78 @@ def can_access_site(
     return building_id in user.allowed_buildings
 
 
+def _verify_credentials(
+    authorization: str | None,
+    x_api_key: str | None,
+    *,
+    expected_token: str | None = None,
+    jwt_secret: str | None = None,
+    site: SiteType = "central",
+    building_id: str | None = None,
+    auth_required: bool = False,
+) -> AuthenticatedUser:
+    auth_active = auth_required or bool(expected_token) or bool(jwt_secret)
+    if not auth_active:
+        return AuthenticatedUser(
+            username="anonymous",
+            role="admin",
+            allowed_buildings=["*"],
+        )
+
+    candidate: str | None = None
+    if authorization and authorization.lower().startswith("bearer "):
+        candidate = authorization[7:].strip()
+    elif x_api_key:
+        candidate = x_api_key.strip()
+
+    if not candidate:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or missing API authentication token",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    if jwt_secret:
+        user = decode_access_token(candidate, jwt_secret)
+        if user is not None:
+            if not can_access_site(user, site=site, building_id=building_id):
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"Role '{user.role}' is not permitted on this site",
+                )
+            return user
+
+    if expected_token and hmac.compare_digest(candidate, expected_token):
+        return AuthenticatedUser(
+            username="api-token",
+            role="admin",
+            allowed_buildings=["*"],
+        )
+
+    raise HTTPException(
+        status_code=401,
+        detail="Invalid or expired API authentication token",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+
+def get_authenticated_user(
+    request: Request,
+    authorization: Annotated[str | None, Header()] = None,
+    x_api_key: Annotated[str | None, Header()] = None,
+) -> AuthenticatedUser:
+    """FastAPI dependency reading auth config from ``request.app.state``."""
+    state = request.app.state
+    return _verify_credentials(
+        authorization,
+        x_api_key,
+        expected_token=getattr(state, "api_auth_token", None),
+        jwt_secret=getattr(state, "jwt_secret", None),
+        site=getattr(state, "auth_site", "central"),
+        building_id=getattr(state, "building_id", None),
+    )
+
+
 def make_api_auth_dependency(
     expected_token: str | None = None,
     *,
@@ -129,55 +201,21 @@ def make_api_auth_dependency(
         authorization: Annotated[str | None, Header()] = None,
         x_api_key: Annotated[str | None, Header()] = None,
     ) -> AuthenticatedUser:
-        auth_active = auth_required or bool(expected_token) or bool(jwt_secret)
-        if not auth_active:
-            return AuthenticatedUser(
-                username="anonymous",
-                role="admin",
-                allowed_buildings=["*"],
-            )
-
-        candidate: str | None = None
-        if authorization and authorization.lower().startswith("bearer "):
-            candidate = authorization[7:].strip()
-        elif x_api_key:
-            candidate = x_api_key.strip()
-
-        if not candidate:
-            raise HTTPException(
-                status_code=401,
-                detail="Invalid or missing API authentication token",
-                headers={"WWW-Authenticate": "Bearer"},
-            )
-
-        if jwt_secret:
-            user = decode_access_token(candidate, jwt_secret)
-            if user is not None:
-                if not can_access_site(user, site=site, building_id=building_id):
-                    raise HTTPException(
-                        status_code=403,
-                        detail=f"Role '{user.role}' is not permitted on this site",
-                    )
-                return user
-
-        if expected_token and hmac.compare_digest(candidate, expected_token):
-            return AuthenticatedUser(
-                username="api-token",
-                role="admin",
-                allowed_buildings=["*"],
-            )
-
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid or expired API authentication token",
-            headers={"WWW-Authenticate": "Bearer"},
+        return _verify_credentials(
+            authorization,
+            x_api_key,
+            expected_token=expected_token,
+            jwt_secret=jwt_secret,
+            site=site,
+            building_id=building_id,
+            auth_required=auth_required,
         )
 
     return _verify
 
 
 def require_roles(
-    auth_dep: Callable[[str | None, str | None], AuthenticatedUser],
+    auth_dep: Callable[..., AuthenticatedUser],
     *roles: UserRole,
 ) -> Callable[..., AuthenticatedUser]:
     """Create a FastAPI dependency requiring one of the specified roles."""

@@ -14,12 +14,15 @@ from collections.abc import AsyncGenerator
 import grpc
 import pytest
 
+from oyivolt_mbem.apps.central_service.telemetry.grpc_router import (
+    create_telemetry_servicer,
+)
+from oyivolt_mbem.apps.central_service.telemetry.hub import CentralTelemetryHub
 from oyivolt_mbem.core.common.config import DEFAULT_GRPC_CHANNEL_OPTIONS
 from oyivolt_mbem.core.common.interceptors import (
     RequestIdClientInterceptor,
     ServerLoggingAndRecoveryInterceptor,
 )
-from oyivolt_mbem.core.common.servicer import DeviceTelemetryServicer
 from oyivolt_mbem.core.device.pzem_004t import PZEM004TDevice
 from oyivolt_mbem.proto import pzem_004t_pb2, pzem_004t_pb2_grpc
 
@@ -27,7 +30,7 @@ from oyivolt_mbem.proto import pzem_004t_pb2, pzem_004t_pb2_grpc
 @pytest.fixture
 async def cross_host_topology() -> AsyncGenerator[
     tuple[
-        DeviceTelemetryServicer,
+        CentralTelemetryHub,
         pzem_004t_pb2_grpc.DeviceTelemetryStub,
         pzem_004t_pb2_grpc.DeviceTelemetryStub,
     ]
@@ -40,7 +43,7 @@ async def cross_host_topology() -> AsyncGenerator[
         interceptors=[ServerLoggingAndRecoveryInterceptor()],
         options=DEFAULT_GRPC_CHANNEL_OPTIONS,
     )
-    servicer = DeviceTelemetryServicer()
+    servicer, hub = create_telemetry_servicer()
     pzem_004t_pb2_grpc.add_DeviceTelemetryServicer_to_server(servicer, server)
 
     port = server.add_insecure_port("127.0.0.1:0")
@@ -64,7 +67,7 @@ async def cross_host_topology() -> AsyncGenerator[
     monitor_stub = pzem_004t_pb2_grpc.DeviceTelemetryStub(monitor_channel)
 
     try:
-        yield servicer, edge_stub, monitor_stub
+        yield hub, edge_stub, monitor_stub
     finally:
         await edge_channel.close()
         await monitor_channel.close()
@@ -73,7 +76,7 @@ async def cross_host_topology() -> AsyncGenerator[
 
 async def test_cross_host_telemetry_streaming(
     cross_host_topology: tuple[
-        DeviceTelemetryServicer,
+        CentralTelemetryHub,
         pzem_004t_pb2_grpc.DeviceTelemetryStub,
         pzem_004t_pb2_grpc.DeviceTelemetryStub,
     ],
@@ -123,7 +126,7 @@ async def test_cross_host_telemetry_streaming(
 
 async def test_cross_host_wildcard_subscription(
     cross_host_topology: tuple[
-        DeviceTelemetryServicer,
+        CentralTelemetryHub,
         pzem_004t_pb2_grpc.DeviceTelemetryStub,
         pzem_004t_pb2_grpc.DeviceTelemetryStub,
     ],
@@ -167,7 +170,7 @@ async def test_cross_host_wildcard_subscription(
 
 async def test_cross_host_subscriber_disconnect_resilience(
     cross_host_topology: tuple[
-        DeviceTelemetryServicer,
+        CentralTelemetryHub,
         pzem_004t_pb2_grpc.DeviceTelemetryStub,
         pzem_004t_pb2_grpc.DeviceTelemetryStub,
     ],
