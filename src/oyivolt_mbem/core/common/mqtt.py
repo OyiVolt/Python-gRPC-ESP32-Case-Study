@@ -1,4 +1,4 @@
-"""Resilient async MQTT consumer using aiomqtt, tenacity, and TaskGroup concurrency."""
+"""Resilient async MQTT consumer using aiomqtt, tenacity supervision, and TaskGroup."""
 
 from __future__ import annotations
 
@@ -10,13 +10,8 @@ from collections.abc import Awaitable, Callable
 
 import aiomqtt
 from pydantic import ValidationError
-from tenacity import (
-    AsyncRetrying,
-    RetryCallState,
-    retry_if_exception_type,
-    wait_random_exponential,
-)
 
+from oyivolt_mbem.core.common.background import run_supervised
 from oyivolt_mbem.core.common.schemas import MQTTReadingPayload
 from oyivolt_mbem.proto import pzem_004t_pb2
 
@@ -29,7 +24,7 @@ SyncReadingHandler = Callable[[pzem_004t_pb2.ReadingReport], pzem_004t_pb2.Ack]
 
 
 class AsyncMQTTConsumer:
-    """Native-asyncio MQTT subscriber with tenacity reconnects and bounded concurrency."""
+    """Native-asyncio MQTT subscriber with supervised reconnects and bounded concurrency."""
 
     def __init__(
         self,
@@ -134,59 +129,39 @@ class AsyncMQTTConsumer:
         finally:
             sem.release()
 
-    def _on_retry(self, retry_state: RetryCallState) -> None:
-        exc = (
-            retry_state.outcome.exception() if retry_state.outcome is not None else None
-        )
-        sleep_s = (
-            retry_state.next_action.sleep
-            if retry_state.next_action is not None
-            else self.retry_base_s
-        )
-        logger.warning(
-            "MQTT connection to %s:%d lost/failed (%s). Retrying in %.1fs...",
-            self.broker_host,
-            self.broker_port,
-            exc,
-            sleep_s,
-        )
+    async def _connect_and_consume(self) -> None:
+        try:
+            async with self._create_client() as client:
+                logger.info(
+                    "Connected to MQTT broker %s:%d. Subscribing to %s (qos=%d)...",
+                    self.broker_host,
+                    self.broker_port,
+                    self.topic,
+                    self.qos,
+                )
+                await client.subscribe(self.topic, qos=self.qos)
+                self._set_connected(True)
+                sem = asyncio.Semaphore(self.worker_concurrency)
+                async with asyncio.TaskGroup() as tg:
+                    async for message in client.messages:
+                        if self._stop_event.is_set():
+                            break
+                        await sem.acquire()
+                        tg.create_task(self._handle_message(message, sem))
+        finally:
+            self._set_connected(False)
 
     async def _consume_loop(self) -> None:
-        retrying = AsyncRetrying(
-            wait=wait_random_exponential(
-                multiplier=self.retry_base_s, max=self.retry_max_s
-            ),
-            retry=retry_if_exception_type((aiomqtt.MqttError, OSError)),
-            before_sleep=self._on_retry,
-            reraise=True,
-        )
         try:
-            async for attempt in retrying:
-                with attempt:
-                    if self._stop_event.is_set():
-                        return
-                    try:
-                        async with self._create_client() as client:
-                            logger.info(
-                                "Connected to MQTT broker %s:%d. Subscribing to %s (qos=%d)...",
-                                self.broker_host,
-                                self.broker_port,
-                                self.topic,
-                                self.qos,
-                            )
-                            await client.subscribe(self.topic, qos=self.qos)
-                            self._set_connected(True)
-                            sem = asyncio.Semaphore(self.worker_concurrency)
-                            async with asyncio.TaskGroup() as tg:
-                                async for message in client.messages:
-                                    if self._stop_event.is_set():
-                                        break
-                                    await sem.acquire()
-                                    tg.create_task(self._handle_message(message, sem))
-                    finally:
-                        self._set_connected(False)
-        except asyncio.CancelledError:
-            logger.info("MQTT consumer loop cancelled.")
+            await run_supervised(
+                f"MQTT consumer ({self.broker_host}:{self.broker_port})",
+                self._connect_and_consume,
+                stop_event=self._stop_event,
+                retry_exceptions=(aiomqtt.MqttError, OSError),
+                retry_base_s=self.retry_base_s,
+                retry_max_s=self.retry_max_s,
+                log=logger,
+            )
         finally:
             self._set_connected(False)
 

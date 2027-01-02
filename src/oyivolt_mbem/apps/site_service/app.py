@@ -23,6 +23,7 @@ from oyivolt_mbem.apps.site_service.sync import (
 )
 from oyivolt_mbem.apps.site_service.telemetry import ingest_reading
 from oyivolt_mbem.core.common.auth import make_api_auth_dependency
+from oyivolt_mbem.core.common.background import BackgroundServiceManager
 from oyivolt_mbem.core.common.errors import register_exception_handlers
 from oyivolt_mbem.core.common.mqtt import AsyncMQTTConsumer
 from oyivolt_mbem.core.common.pubsub import TelemetryPubSubHub
@@ -77,8 +78,9 @@ def create_app(app_settings: SiteSettings | None = None) -> FastAPI:
             if cfg.central_grpc_target
             else None
         )
+        services = BackgroundServiceManager()
         if forwarder is not None:
-            await forwarder.start()
+            services.register(forwarder)
 
         mqtt_consumer: AsyncMQTTConsumer | None = None
         if cfg.mqtt_broker_host:
@@ -98,7 +100,9 @@ def create_app(app_settings: SiteSettings | None = None) -> FastAPI:
                 ca_cert_path=cfg.mqtt_ca_cert_path,
                 tls_insecure=cfg.mqtt_tls_insecure,
             )
-            await mqtt_consumer.start()
+            services.register(mqtt_consumer)
+
+        await services.start_all()
 
         scheduler = create_site_scheduler(
             cfg=cfg,
@@ -124,10 +128,7 @@ def create_app(app_settings: SiteSettings | None = None) -> FastAPI:
         finally:
             fastapi_app.state.shutting_down = True
             await scheduler.shutdown(wait=False)
-            if mqtt_consumer is not None:
-                await mqtt_consumer.stop()
-            if forwarder is not None:
-                await forwarder.stop()
+            await services.stop_all()
             await user_store.close()
             await repo.close()
 

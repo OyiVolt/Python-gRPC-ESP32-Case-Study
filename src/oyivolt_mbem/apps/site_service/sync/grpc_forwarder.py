@@ -12,13 +12,8 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 
 import grpc
-from tenacity import (
-    AsyncRetrying,
-    RetryCallState,
-    retry_if_exception_type,
-    wait_random_exponential,
-)
 
+from oyivolt_mbem.core.common.background import run_supervised
 from oyivolt_mbem.core.common.config import DEFAULT_GRPC_CHANNEL_OPTIONS
 from oyivolt_mbem.core.common.interceptors import (
     AUTH_HEADER,
@@ -177,18 +172,6 @@ class GrpcOutboundForwarder:
         self.is_control_connected = False
         logger.info("Stopped gRPC outbound forwarder.")
 
-    def _before_retry_sleep(self, retry_state: RetryCallState) -> None:
-        self.is_connected = False
-        exc = retry_state.outcome.exception() if retry_state.outcome else None
-        sleep_s = retry_state.next_action.sleep if retry_state.next_action else 0.0
-        logger.warning(
-            "Outbound gRPC stream to %s failed (attempt %d, err=%s). Retrying in %.2fs...",
-            self.target,
-            retry_state.attempt_number,
-            exc,
-            sleep_s,
-        )
-
     def _record_flushed_id(self, row_id: int) -> None:
         self._flushed_ids[row_id] = None
         if len(self._flushed_ids) > self._max_flushed_ids:
@@ -287,22 +270,24 @@ class GrpcOutboundForwarder:
         finally:
             self._active_calls.discard(call)  # type: ignore[arg-type]
 
+    async def _run_telemetry_once(self) -> None:
+        if self._stub is None:
+            self._stop_event.set()
+            return
+        await self._flush_outbox_batches()
+        await self._stream_live_telemetry()
+
     async def _run_worker(self) -> None:
-        while True:
-            async for attempt in AsyncRetrying(
-                retry=retry_if_exception_type(grpc.RpcError),
-                wait=wait_random_exponential(
-                    multiplier=self._retry_base_s,
-                    max=self._retry_max_s,
-                ),
-                before_sleep=self._before_retry_sleep,
-                reraise=True,
-            ):
-                with attempt:
-                    if self._stub is None:
-                        return
-                    await self._flush_outbox_batches()
-                    await self._stream_live_telemetry()
+        await run_supervised(
+            f"Outbound gRPC stream ({self.target})",
+            self._run_telemetry_once,
+            stop_event=self._stop_event,
+            retry_exceptions=(grpc.RpcError,),
+            retry_base_s=self._retry_base_s,
+            retry_max_s=self._retry_max_s,
+            on_before_retry=lambda _: setattr(self, "is_connected", False),
+            log=logger,
+        )
 
     async def _handle_command(
         self, cmd: pzem_004t_pb2.BuildingCommand
@@ -355,54 +340,57 @@ class GrpcOutboundForwarder:
         )
         return True, f"executed {cmd.command_type}"
 
+    async def _run_control_once(self) -> None:
+        if self._stub is None:
+            self._stop_event.set()
+            return
+        ack_queue: asyncio.Queue[pzem_004t_pb2.CommandAck] = asyncio.Queue()
+        await ack_queue.put(
+            pzem_004t_pb2.CommandAck(
+                command_id="",
+                building_id=self.building_id,
+                accepted=True,
+                message="REGISTER",
+                acked_at_unix_ms=int(time.time() * 1000),
+            )
+        )
+
+        async def _ack_iter(
+            q: asyncio.Queue[pzem_004t_pb2.CommandAck] = ack_queue,
+        ) -> AsyncIterator[pzem_004t_pb2.CommandAck]:
+            while not self._stop_event.is_set():
+                yield await q.get()
+
+        call = self._stub.BuildingControl(
+            _ack_iter(),
+            metadata=self._call_metadata(),
+        )
+        self._active_calls.add(call)  # type: ignore[arg-type]
+        self.is_control_connected = True
+        try:
+            async for cmd in call:
+                accepted, msg = await self._handle_command(cmd)
+                await ack_queue.put(
+                    pzem_004t_pb2.CommandAck(
+                        command_id=cmd.command_id,
+                        building_id=self.building_id,
+                        accepted=accepted,
+                        message=msg,
+                        acked_at_unix_ms=int(time.time() * 1000),
+                    )
+                )
+        finally:
+            self._active_calls.discard(call)  # type: ignore[arg-type]
+            self.is_control_connected = False
+
     async def _run_control_worker(self) -> None:
-        while True:
-            async for attempt in AsyncRetrying(
-                retry=retry_if_exception_type(grpc.RpcError),
-                wait=wait_random_exponential(
-                    multiplier=self._retry_base_s,
-                    max=self._retry_max_s,
-                ),
-                reraise=True,
-            ):
-                with attempt:
-                    if self._stub is None:
-                        return
-                    ack_queue: asyncio.Queue[pzem_004t_pb2.CommandAck] = asyncio.Queue()
-                    await ack_queue.put(
-                        pzem_004t_pb2.CommandAck(
-                            command_id="",
-                            building_id=self.building_id,
-                            accepted=True,
-                            message="REGISTER",
-                            acked_at_unix_ms=int(time.time() * 1000),
-                        )
-                    )
-
-                    async def _ack_iter(
-                        q: asyncio.Queue[pzem_004t_pb2.CommandAck] = ack_queue,
-                    ) -> AsyncIterator[pzem_004t_pb2.CommandAck]:
-                        while not self._stop_event.is_set():
-                            yield await q.get()
-
-                    call = self._stub.BuildingControl(
-                        _ack_iter(),
-                        metadata=self._call_metadata(),
-                    )
-                    self._active_calls.add(call)  # type: ignore[arg-type]
-                    self.is_control_connected = True
-                    try:
-                        async for cmd in call:
-                            accepted, msg = await self._handle_command(cmd)
-                            await ack_queue.put(
-                                pzem_004t_pb2.CommandAck(
-                                    command_id=cmd.command_id,
-                                    building_id=self.building_id,
-                                    accepted=accepted,
-                                    message=msg,
-                                    acked_at_unix_ms=int(time.time() * 1000),
-                                )
-                            )
-                    finally:
-                        self._active_calls.discard(call)  # type: ignore[arg-type]
-                        self.is_control_connected = False
+        await run_supervised(
+            f"Outbound gRPC control stream ({self.target})",
+            self._run_control_once,
+            stop_event=self._stop_event,
+            retry_exceptions=(grpc.RpcError,),
+            retry_base_s=self._retry_base_s,
+            retry_max_s=self._retry_max_s,
+            on_before_retry=lambda _: setattr(self, "is_control_connected", False),
+            log=logger,
+        )
