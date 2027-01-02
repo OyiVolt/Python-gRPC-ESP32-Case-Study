@@ -8,18 +8,21 @@ import os
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
-import grpc
 import uvicorn
 from asgi_correlation_id import CorrelationIdMiddleware  # type: ignore[import-untyped]
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from grpc_health.v1 import health, health_pb2, health_pb2_grpc
 
+from oyivolt_mbem.apps.central_service.auth import make_central_auth_router
 from oyivolt_mbem.apps.central_service.config import CentralSettings, settings
 from oyivolt_mbem.apps.central_service.models import CentralUserModel
 from oyivolt_mbem.apps.central_service.repository import CentralPostgresRepository
-from oyivolt_mbem.apps.central_service.router import build_central_router
-from oyivolt_mbem.core.common.auth import make_api_auth_dependency
+from oyivolt_mbem.apps.central_service.router import router as central_router
+from oyivolt_mbem.apps.central_service.telemetry.grpc_router import (
+    grpc_router as telemetry_grpc_router,
+)
+from oyivolt_mbem.apps.central_service.telemetry.hub import CentralTelemetryHub
+from oyivolt_mbem.core.common.auth import get_authenticated_user
 from oyivolt_mbem.core.common.config import DEFAULT_GRPC_CHANNEL_OPTIONS
 from oyivolt_mbem.core.common.errors import register_exception_handlers
 from oyivolt_mbem.core.common.interceptors import (
@@ -27,18 +30,20 @@ from oyivolt_mbem.core.common.interceptors import (
     ServerLoggingAndRecoveryInterceptor,
 )
 from oyivolt_mbem.core.common.rate_limit import create_limiter, register_rate_limiting
-from oyivolt_mbem.core.common.servicer import DeviceTelemetryServicer
 from oyivolt_mbem.core.common.user_store import (
     InMemoryUserStore,
     SqlAlchemyUserStore,
     UserStore,
     bootstrap_admin_user,
 )
+from oyivolt_mbem.core.microservices import (
+    GrpcServerTransport,
+    MicroserviceRegistry,
+)
 from oyivolt_mbem.core.storage import (
     InMemoryTelemetryRepository,
     TelemetryRepository,
 )
-from oyivolt_mbem.proto import pzem_004t_pb2_grpc
 
 logger = logging.getLogger("central_service")
 
@@ -64,9 +69,11 @@ def create_app(app_settings: CentralSettings | None = None) -> FastAPI:
             username=cfg.auth_admin_username,
             password=cfg.auth_admin_password,
         )
-        servicer = DeviceTelemetryServicer(repository=repo)
-
-        grpc_server = grpc.aio.server(
+        telemetry_hub = CentralTelemetryHub(repository=repo)
+        bind_addr = f"{cfg.grpc_bind_host}:{cfg.grpc_port}"
+        grpc_transport = GrpcServerTransport(
+            routers=[telemetry_grpc_router],
+            bind_addr=bind_addr,
             interceptors=[
                 ServerAuthInterceptor(
                     cfg.grpc_auth_token,
@@ -76,20 +83,8 @@ def create_app(app_settings: CentralSettings | None = None) -> FastAPI:
             ],
             options=DEFAULT_GRPC_CHANNEL_OPTIONS,
         )
-        pzem_004t_pb2_grpc.add_DeviceTelemetryServicer_to_server(servicer, grpc_server)
-
-        health_servicer = health.HealthServicer()
-        health_pb2_grpc.add_HealthServicer_to_server(health_servicer, grpc_server)
-        service_name = pzem_004t_pb2_grpc.DeviceTelemetryServicer.__name__
-        health_servicer.set("", health_pb2.HealthCheckResponse.SERVING)
-        health_servicer.set(service_name, health_pb2.HealthCheckResponse.SERVING)
-
-        bind_addr = f"{cfg.grpc_bind_host}:{cfg.grpc_port}"
-        bound_port = grpc_server.add_insecure_port(bind_addr)
-        await grpc_server.start()
-        logger.info(
-            "Embedded gRPC Server listening on %s (port=%d)", bind_addr, bound_port
-        )
+        registry = MicroserviceRegistry(state_provider=lambda: fastapi_app.state)
+        registry.connect(grpc_transport)
 
         fastapi_app.state.repo = repo
         fastapi_app.state.user_store = user_store
@@ -98,25 +93,24 @@ def create_app(app_settings: CentralSettings | None = None) -> FastAPI:
         fastapi_app.state.auth_token_ttl_s = cfg.auth_token_ttl_s
         fastapi_app.state.internal_sync_token = cfg.grpc_auth_token
         fastapi_app.state.building_sync_tokens = cfg.grpc_building_tokens
-        fastapi_app.state.servicer = servicer
-        fastapi_app.state.grpc_server = grpc_server
-        fastapi_app.state.grpc_port = bound_port
+        fastapi_app.state.telemetry_hub = telemetry_hub
+        fastapi_app.state.servicer = telemetry_hub
         fastapi_app.state.shutting_down = False
-        fastapi_app.state.grpc_serving = True
+        fastapi_app.state.grpc_serving = False
+
+        await registry.start_all()
+        fastapi_app.state.grpc_server = grpc_transport.server
+        fastapi_app.state.grpc_port = grpc_transport.bound_port
+        fastapi_app.state.grpc_serving = grpc_transport.is_serving
 
         try:
             yield
         finally:
             fastapi_app.state.shutting_down = True
             fastapi_app.state.grpc_serving = False
-            health_servicer.set("", health_pb2.HealthCheckResponse.NOT_SERVING)
-            health_servicer.set(
-                service_name, health_pb2.HealthCheckResponse.NOT_SERVING
-            )
-            await grpc_server.stop(grace=5.0)
+            await registry.stop_all()
             await user_store.close()
             await repo.close()
-            logger.info("Embedded gRPC Server stopped.")
 
     fastapi_app = FastAPI(
         title="PZEM-004T Central Multi-Building Platform",
@@ -135,15 +129,17 @@ def create_app(app_settings: CentralSettings | None = None) -> FastAPI:
         allow_headers=["*"],
     )
     fastapi_app.add_middleware(CorrelationIdMiddleware)
+    fastapi_app.state.jwt_secret = cfg.auth_jwt_secret
+    fastapi_app.state.api_auth_token = cfg.api_auth_token
+    fastapi_app.state.auth_token_ttl_s = cfg.auth_token_ttl_s
+    fastapi_app.state.auth_site = "central"
     limiter = create_limiter()
     register_exception_handlers(fastapi_app)
     register_rate_limiting(fastapi_app, limiter)
-    auth_dep = make_api_auth_dependency(
-        cfg.api_auth_token,
-        jwt_secret=cfg.auth_jwt_secret,
-        site="central",
+    fastapi_app.include_router(central_router)
+    fastapi_app.include_router(
+        make_central_auth_router(auth_dep=get_authenticated_user, limiter=limiter)
     )
-    fastapi_app.include_router(build_central_router(auth_dep, limiter))
 
     return fastapi_app
 

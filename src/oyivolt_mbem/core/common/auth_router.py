@@ -59,7 +59,7 @@ class ChangePasswordResponse(BaseModel):
 
 def make_auth_router(
     *,
-    auth_dep: Callable[[str | None, str | None], AuthenticatedUser],
+    auth_dep: Callable[..., AuthenticatedUser],
     site: SiteType,
     building_id: str | None = None,
     limiter: Limiter | None = None,

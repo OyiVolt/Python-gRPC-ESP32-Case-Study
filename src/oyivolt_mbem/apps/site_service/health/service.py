@@ -8,7 +8,7 @@ from fastapi import HTTPException
 
 from oyivolt_mbem.apps.site_service.health.schemas import ReadinessResponse
 from oyivolt_mbem.apps.site_service.sync.grpc_forwarder import GrpcOutboundForwarder
-from oyivolt_mbem.core.common.mqtt import AsyncMQTTConsumer
+from oyivolt_mbem.core.microservices import MQTTTransport
 from oyivolt_mbem.core.storage import TelemetryRepository
 
 
@@ -16,7 +16,7 @@ async def check_readiness(
     repo: TelemetryRepository,
     *,
     forwarder: GrpcOutboundForwarder | None,
-    mqtt_consumer: AsyncMQTTConsumer | None,
+    mqtt_consumer: MQTTTransport | None,
     shutting_down: bool,
 ) -> ReadinessResponse:
     """Verify DB connectivity and report MQTT / gRPC forwarder degradation state."""

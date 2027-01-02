@@ -10,13 +10,13 @@ from oyivolt_mbem.apps.central_service.buildings.schemas import (
     BuildingSummaryResponse,
     TelemetrySummaryResponse,
 )
-from oyivolt_mbem.core.common.servicer import DeviceTelemetryServicer
+from oyivolt_mbem.apps.central_service.telemetry.hub import CentralTelemetryHub
 from oyivolt_mbem.core.storage import TelemetryRepository
 
 
 async def list_buildings(
     repo: TelemetryRepository,
-    servicer: DeviceTelemetryServicer,
+    servicer: CentralTelemetryHub,
 ) -> list[BuildingSummaryResponse]:
     """List all monitored buildings with aggregated power, energy, and live stream status."""
     buildings = await repo.list_buildings()
@@ -52,7 +52,7 @@ async def get_building_summary(
 
 
 async def dispatch_building_command(
-    servicer: DeviceTelemetryServicer,
+    servicer: CentralTelemetryHub,
     building_id: str,
     body: BuildingCommandRequest,
 ) -> BuildingCommandResponse:
@@ -65,7 +65,7 @@ async def dispatch_building_command(
 
 
 def get_command_status(
-    servicer: DeviceTelemetryServicer,
+    servicer: CentralTelemetryHub,
     building_id: str,
     command_id: str,
 ) -> BuildingCommandResponse:

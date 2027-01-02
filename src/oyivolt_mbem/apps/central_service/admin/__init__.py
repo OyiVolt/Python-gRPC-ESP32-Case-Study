@@ -1,5 +1,5 @@
 """Central admin user management module."""
 
-from oyivolt_mbem.apps.central_service.admin.router import make_admin_router
+from oyivolt_mbem.apps.central_service.admin.router import router
 
-__all__ = ["make_admin_router"]
+__all__ = ["router"]

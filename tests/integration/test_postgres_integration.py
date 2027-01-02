@@ -14,7 +14,9 @@ from alembic.script import ScriptDirectory
 from sqlalchemy import text
 from testcontainers.community.postgres import PostgresContainer
 
-from oyivolt_mbem.core.common.servicer import DeviceTelemetryServicer
+from oyivolt_mbem.apps.central_service.telemetry.grpc_router import (
+    create_telemetry_servicer,
+)
 from oyivolt_mbem.core.storage import (
     PostgresTelemetryRepository,
     normalize_postgres_url,
@@ -100,7 +102,7 @@ def test_servicer_grpc_rpcs_with_real_postgres_18() -> None:
     async def _run(connection_url: str) -> None:
         repo = PostgresTelemetryRepository(connection_url)
         server = grpc.aio.server()
-        servicer = DeviceTelemetryServicer(repository=repo)
+        servicer, _hub = create_telemetry_servicer(repository=repo)
         pzem_004t_pb2_grpc.add_DeviceTelemetryServicer_to_server(servicer, server)
         port = server.add_insecure_port("127.0.0.1:0")
         await server.start()

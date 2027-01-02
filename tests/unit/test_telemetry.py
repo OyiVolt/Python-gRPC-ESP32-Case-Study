@@ -8,19 +8,20 @@ from collections.abc import AsyncGenerator
 import grpc
 import pytest
 
-from oyivolt_mbem.core.common.servicer import DeviceTelemetryServicer
+from oyivolt_mbem.apps.central_service.telemetry.grpc_router import (
+    create_telemetry_servicer,
+)
+from oyivolt_mbem.apps.central_service.telemetry.hub import CentralTelemetryHub
 from oyivolt_mbem.core.device.pzem_004t import PZEM004TDevice
 from oyivolt_mbem.proto import pzem_004t_pb2, pzem_004t_pb2_grpc
 
 
 @pytest.fixture
 async def telemetry_env() -> AsyncGenerator[
-    tuple[
-        DeviceTelemetryServicer, pzem_004t_pb2_grpc.DeviceTelemetryStub, PZEM004TDevice
-    ]
+    tuple[CentralTelemetryHub, pzem_004t_pb2_grpc.DeviceTelemetryStub, PZEM004TDevice]
 ]:
     server = grpc.aio.server()
-    servicer = DeviceTelemetryServicer()
+    servicer, hub = create_telemetry_servicer()
     pzem_004t_pb2_grpc.add_DeviceTelemetryServicer_to_server(servicer, server)
     port = server.add_insecure_port("127.0.0.1:0")
     await server.start()
@@ -30,7 +31,7 @@ async def telemetry_env() -> AsyncGenerator[
     device = PZEM004TDevice(seed=42)
 
     try:
-        yield servicer, stub, device
+        yield hub, stub, device
     finally:
         await channel.close()
         await server.stop(grace=0)
@@ -38,7 +39,7 @@ async def telemetry_env() -> AsyncGenerator[
 
 async def test_valid_reading_is_acknowledged_and_stored(
     telemetry_env: tuple[
-        DeviceTelemetryServicer, pzem_004t_pb2_grpc.DeviceTelemetryStub, PZEM004TDevice
+        CentralTelemetryHub, pzem_004t_pb2_grpc.DeviceTelemetryStub, PZEM004TDevice
     ],
 ) -> None:
     servicer, stub, device = telemetry_env
@@ -56,7 +57,7 @@ async def test_valid_reading_is_acknowledged_and_stored(
 
 async def test_invalid_reading_is_rejected(
     telemetry_env: tuple[
-        DeviceTelemetryServicer, pzem_004t_pb2_grpc.DeviceTelemetryStub, PZEM004TDevice
+        CentralTelemetryHub, pzem_004t_pb2_grpc.DeviceTelemetryStub, PZEM004TDevice
     ],
 ) -> None:
     servicer, stub, device = telemetry_env
@@ -74,7 +75,7 @@ async def test_invalid_reading_is_rejected(
 
 async def test_batch_upload_produces_summary(
     telemetry_env: tuple[
-        DeviceTelemetryServicer, pzem_004t_pb2_grpc.DeviceTelemetryStub, PZEM004TDevice
+        CentralTelemetryHub, pzem_004t_pb2_grpc.DeviceTelemetryStub, PZEM004TDevice
     ],
 ) -> None:
     servicer, stub, device = telemetry_env
@@ -98,7 +99,7 @@ async def test_batch_upload_produces_summary(
 
 async def test_streams_live_readings_for_device(
     telemetry_env: tuple[
-        DeviceTelemetryServicer, pzem_004t_pb2_grpc.DeviceTelemetryStub, PZEM004TDevice
+        CentralTelemetryHub, pzem_004t_pb2_grpc.DeviceTelemetryStub, PZEM004TDevice
     ],
 ) -> None:
     servicer, stub, device = telemetry_env
@@ -136,7 +137,7 @@ async def test_streams_live_readings_for_device(
 
 async def test_every_reading_gets_an_ack(
     telemetry_env: tuple[
-        DeviceTelemetryServicer, pzem_004t_pb2_grpc.DeviceTelemetryStub, PZEM004TDevice
+        CentralTelemetryHub, pzem_004t_pb2_grpc.DeviceTelemetryStub, PZEM004TDevice
     ],
 ) -> None:
     servicer, stub, device = telemetry_env
@@ -155,7 +156,7 @@ async def test_every_reading_gets_an_ack(
 
 async def test_bidi_stream_rejects_invalid_and_accepts_valid(
     telemetry_env: tuple[
-        DeviceTelemetryServicer, pzem_004t_pb2_grpc.DeviceTelemetryStub, PZEM004TDevice
+        CentralTelemetryHub, pzem_004t_pb2_grpc.DeviceTelemetryStub, PZEM004TDevice
     ],
 ) -> None:
     servicer, stub, device = telemetry_env
@@ -173,7 +174,7 @@ async def test_bidi_stream_rejects_invalid_and_accepts_valid(
 
 async def test_batch_mixed_valid_invalid_and_empty(
     telemetry_env: tuple[
-        DeviceTelemetryServicer, pzem_004t_pb2_grpc.DeviceTelemetryStub, PZEM004TDevice
+        CentralTelemetryHub, pzem_004t_pb2_grpc.DeviceTelemetryStub, PZEM004TDevice
     ],
 ) -> None:
     _servicer, stub, device = telemetry_env
@@ -229,7 +230,7 @@ async def test_batch_mixed_valid_invalid_and_empty(
 )
 async def test_is_valid_boundary_conditions(
     telemetry_env: tuple[
-        DeviceTelemetryServicer, pzem_004t_pb2_grpc.DeviceTelemetryStub, PZEM004TDevice
+        CentralTelemetryHub, pzem_004t_pb2_grpc.DeviceTelemetryStub, PZEM004TDevice
     ],
     bad_report: pzem_004t_pb2.ReadingReport,
 ) -> None:
@@ -239,7 +240,7 @@ async def test_is_valid_boundary_conditions(
 
 
 def test_subscriber_queue_full_drops_gracefully() -> None:
-    servicer = DeviceTelemetryServicer()
+    servicer = CentralTelemetryHub()
     q: asyncio.Queue[pzem_004t_pb2.ReadingReport] = asyncio.Queue(maxsize=1)
     servicer._subscribers["D1"].add(q)
     valid = pzem_004t_pb2.ReadingReport(
