@@ -11,7 +11,9 @@ from testcontainers.core.container import DockerContainer
 from testcontainers.core.wait_strategies import LogMessageWaitStrategy
 
 from oyivolt_mbem.apps.mqtt_sensor_node.app import run_sensor_node
+from oyivolt_mbem.core.common.events import EventRouter
 from oyivolt_mbem.core.common.mqtt import AsyncMQTTConsumer
+from oyivolt_mbem.core.common.schemas import MQTTReadingPayload
 from oyivolt_mbem.core.common.servicer import DeviceTelemetryServicer
 from oyivolt_mbem.proto import pzem_004t_pb2, pzem_004t_pb2_grpc
 
@@ -38,8 +40,14 @@ async def test_real_mosquitto_broker_to_grpc_streaming() -> None:
         channel = grpc.aio.insecure_channel(f"127.0.0.1:{grpc_port}")
 
         status_events: list[bool] = []
+        mqtt_router = EventRouter()
+
+        @mqtt_router.event("devices/+/telemetry")
+        async def _on_reading(payload: MQTTReadingPayload) -> None:
+            await servicer.ingest_reading_async(payload.to_proto())
+
         mqtt_consumer = AsyncMQTTConsumer(
-            on_reading=servicer.ingest_reading_async,
+            router=mqtt_router,
             broker_host=broker_host,
             broker_port=broker_port,
             on_status_change=status_events.append,

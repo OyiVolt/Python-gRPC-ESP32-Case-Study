@@ -11,6 +11,7 @@ import grpc
 import pytest
 from grpc_health.v1 import health, health_pb2, health_pb2_grpc
 
+from oyivolt_mbem.core.common.events import EventRouter
 from oyivolt_mbem.core.common.interceptors import (
     RequestIdClientInterceptor,
     ServerLoggingAndRecoveryInterceptor,
@@ -114,9 +115,8 @@ async def test_streaming_call_with_client_and_server_interceptors(
 
 def test_mqtt_consumer_status_tracking() -> None:
     transitions: list[bool] = []
-    servicer = DeviceTelemetryServicer()
     consumer = AsyncMQTTConsumer(
-        on_reading=servicer.ingest_reading_async,
+        router=EventRouter(),
         broker_host="localhost",
         on_status_change=transitions.append,
     )

@@ -8,13 +8,14 @@ import json
 import logging
 import time
 from collections import deque
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator
 from pathlib import Path
 
 import grpc
 
 from oyivolt_mbem.core.common.background import run_supervised
 from oyivolt_mbem.core.common.config import DEFAULT_GRPC_CHANNEL_OPTIONS
+from oyivolt_mbem.core.common.events import EventContext, EventRouter
 from oyivolt_mbem.core.common.interceptors import (
     AUTH_HEADER,
     BUILDING_ID_HEADER,
@@ -50,10 +51,7 @@ class GrpcOutboundForwarder:
         outbox_batch_size: int = 100,
         retry_base_s: float = 1.0,
         retry_max_s: float = 30.0,
-        on_command: Callable[
-            [pzem_004t_pb2.BuildingCommand], Awaitable[tuple[bool, str]]
-        ]
-        | None = None,
+        command_router: EventRouter | None = None,
     ) -> None:
         self.target = target
         self.building_id = building_id
@@ -67,7 +65,9 @@ class GrpcOutboundForwarder:
         self._outbox_batch_size = outbox_batch_size
         self._retry_base_s = retry_base_s
         self._retry_max_s = retry_max_s
-        self._on_command = on_command
+        self.command_router: EventRouter = self._build_default_command_router()
+        if command_router is not None:
+            self.command_router.include_router(command_router, replace=True)
         self._channel: grpc.aio.Channel | None = None
         self._stub: pzem_004t_pb2_grpc.DeviceTelemetryStub | None = None
         self._worker_task: asyncio.Task[None] | None = None
@@ -289,6 +289,36 @@ class GrpcOutboundForwarder:
             log=logger,
         )
 
+    def _build_default_command_router(self) -> EventRouter:
+        router = EventRouter()
+
+        @router.message("PING")
+        def _on_ping() -> tuple[bool, str]:
+            return True, "PONG"
+
+        @router.message("SET_SAMPLE_INTERVAL")
+        def _on_set_interval(ctx: EventContext) -> tuple[bool, str]:
+            payload = ctx.payload if isinstance(ctx.payload, dict) else {}
+            raw_val = payload.get("interval_s")
+            if isinstance(raw_val, (int, float)) and raw_val > 0:
+                self.sample_interval_s = float(raw_val)
+                logger.info(
+                    "Building %s updated sample_interval_s=%.2f",
+                    self.building_id,
+                    self.sample_interval_s,
+                )
+                return True, f"sample_interval_s set to {self.sample_interval_s}"
+            return False, "invalid interval_s in payload"
+
+        @router.message("THRESHOLD_ALERT")
+        def _on_threshold_alert(ctx: EventContext) -> tuple[bool, str]:
+            logger.warning(
+                "Received THRESHOLD_ALERT from central platform: %s", ctx.payload
+            )
+            return True, "alert acknowledged"
+
+        return router
+
     async def _handle_command(
         self, cmd: pzem_004t_pb2.BuildingCommand
     ) -> tuple[bool, str]:
@@ -310,27 +340,19 @@ class GrpcOutboundForwarder:
         )
         if len(self.received_commands) > self._max_received_commands:
             del self.received_commands[: -self._max_received_commands]
-        if self._on_command is not None:
-            return await self._on_command(cmd)
 
-        if cmd.command_type == "PING":
-            return True, "PONG"
-        if cmd.command_type == "SET_SAMPLE_INTERVAL":
-            raw_val = payload.get("interval_s")
-            if isinstance(raw_val, (int, float)) and raw_val > 0:
-                self.sample_interval_s = float(raw_val)
-                logger.info(
-                    "Building %s updated sample_interval_s=%.2f",
-                    self.building_id,
-                    self.sample_interval_s,
-                )
-                return True, f"sample_interval_s set to {self.sample_interval_s}"
-            return False, "invalid interval_s in payload"
-        if cmd.command_type == "THRESHOLD_ALERT":
-            logger.warning(
-                "Received THRESHOLD_ALERT from central platform: %s", payload
-            )
-            return True, "alert acknowledged"
+        ctx = EventContext(
+            pattern=cmd.command_type,
+            payload=payload,
+            metadata={
+                "command_id": cmd.command_id,
+                "building_id": self.building_id,
+                "issued_at_unix_ms": cmd.issued_at_unix_ms,
+            },
+        )
+        matched, result = await self.command_router.dispatch_one(ctx)
+        if matched:
+            return result  # type: ignore[return-value]
 
         logger.info(
             "Building %s executed command=%s payload=%s",

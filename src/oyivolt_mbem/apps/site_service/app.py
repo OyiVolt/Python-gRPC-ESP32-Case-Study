@@ -25,9 +25,11 @@ from oyivolt_mbem.apps.site_service.telemetry import ingest_reading
 from oyivolt_mbem.core.common.auth import make_api_auth_dependency
 from oyivolt_mbem.core.common.background import BackgroundServiceManager
 from oyivolt_mbem.core.common.errors import register_exception_handlers
+from oyivolt_mbem.core.common.events import EventRouter
 from oyivolt_mbem.core.common.mqtt import AsyncMQTTConsumer
 from oyivolt_mbem.core.common.pubsub import TelemetryPubSubHub
 from oyivolt_mbem.core.common.rate_limit import create_limiter, register_rate_limiting
+from oyivolt_mbem.core.common.schemas import MQTTReadingPayload
 from oyivolt_mbem.core.common.user_store import (
     InMemoryUserStore,
     SqlAlchemyUserStore,
@@ -84,10 +86,20 @@ def create_app(app_settings: SiteSettings | None = None) -> FastAPI:
 
         mqtt_consumer: AsyncMQTTConsumer | None = None
         if cfg.mqtt_broker_host:
+            mqtt_router = EventRouter()
+
+            @mqtt_router.event(cfg.mqtt_topic)
+            async def _on_mqtt_telemetry(payload: MQTTReadingPayload) -> None:
+                await ingest_reading(
+                    repo,
+                    forwarder,
+                    hub,
+                    payload.to_proto(),
+                    building_id=cfg.building_id,
+                )
+
             mqtt_consumer = AsyncMQTTConsumer(
-                on_reading=lambda r: ingest_reading(
-                    repo, forwarder, hub, r, building_id=cfg.building_id
-                ),
+                router=mqtt_router,
                 broker_host=cfg.mqtt_broker_host,
                 broker_port=cfg.mqtt_broker_port,
                 topic=cfg.mqtt_topic,

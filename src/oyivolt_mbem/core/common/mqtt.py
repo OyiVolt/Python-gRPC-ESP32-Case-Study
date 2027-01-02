@@ -1,4 +1,4 @@
-"""Resilient async MQTT consumer using aiomqtt, tenacity supervision, and TaskGroup."""
+"""Resilient async MQTT consumer using aiomqtt, tenacity supervision, and EventRouter."""
 
 from __future__ import annotations
 
@@ -6,30 +6,23 @@ import asyncio
 import contextlib
 import logging
 import ssl
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 
 import aiomqtt
-from pydantic import ValidationError
 
 from oyivolt_mbem.core.common.background import run_supervised
-from oyivolt_mbem.core.common.schemas import MQTTReadingPayload
-from oyivolt_mbem.proto import pzem_004t_pb2
+from oyivolt_mbem.core.common.events import EventContext, EventRouter
 
 logger = logging.getLogger("mqtt_consumer")
 
-AsyncReadingHandler = Callable[
-    [pzem_004t_pb2.ReadingReport], Awaitable[pzem_004t_pb2.Ack]
-]
-SyncReadingHandler = Callable[[pzem_004t_pb2.ReadingReport], pzem_004t_pb2.Ack]
-
 
 class AsyncMQTTConsumer:
-    """Native-asyncio MQTT subscriber with supervised reconnects and bounded concurrency."""
+    """Native-asyncio MQTT subscriber routing messages into an ``EventRouter``."""
 
     def __init__(
         self,
-        on_reading: AsyncReadingHandler | SyncReadingHandler,
-        broker_host: str,
+        router: EventRouter,
+        broker_host: str = "localhost",
         broker_port: int = 1883,
         topic: str = "devices/+/telemetry",
         on_status_change: Callable[[bool], None] | None = None,
@@ -45,7 +38,7 @@ class AsyncMQTTConsumer:
         ca_cert_path: str | None = None,
         tls_insecure: bool = False,
     ) -> None:
-        self.on_reading = on_reading
+        self.router = router
         self.broker_host = broker_host
         self.broker_port = broker_port
         self.topic = topic
@@ -91,41 +84,24 @@ class AsyncMQTTConsumer:
             tls_insecure=self.tls_insecure if self.tls_enabled else None,
         )
 
-    @staticmethod
-    def _parse_payload(payload: object) -> pzem_004t_pb2.ReadingReport | None:
-        if not isinstance(payload, (bytes, bytearray, str)):
-            logger.warning(
-                "Unsupported MQTT payload type %s; skipping.", type(payload).__name__
-            )
-            return None
-
-        try:
-            return MQTTReadingPayload.model_validate_json(payload).to_proto()
-        except (ValidationError, ValueError) as err:
-            logger.warning("Failed to parse MQTT message payload: %s", err)
-            return None
-
-    async def _dispatch_reading(
-        self, reading: pzem_004t_pb2.ReadingReport
-    ) -> pzem_004t_pb2.Ack:
-        result = self.on_reading(reading)
-        if asyncio.iscoroutine(result):
-            return await result
-        return result  # type: ignore[return-value]
-
     async def _handle_message(
         self, message: aiomqtt.Message, sem: asyncio.Semaphore
     ) -> None:
         try:
-            reading = self._parse_payload(message.payload)
-            if reading is None:
-                return
-            ack = await self._dispatch_reading(reading)
-            logger.debug("MQTT reading ingested: %s", ack.message)
+            ctx = EventContext(
+                pattern=str(message.topic),
+                payload=message.payload,
+                metadata={
+                    "qos": message.qos,
+                    "retain": message.retain,
+                    "mid": message.mid,
+                },
+            )
+            await self.router.dispatch(ctx)
         except asyncio.CancelledError:
             raise
         except Exception:
-            logger.exception("Failed to ingest MQTT message on %s", message.topic)
+            logger.exception("Failed to handle MQTT message on %s", message.topic)
         finally:
             sem.release()
 
