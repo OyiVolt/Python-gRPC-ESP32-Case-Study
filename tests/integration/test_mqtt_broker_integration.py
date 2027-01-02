@@ -65,7 +65,7 @@ async def test_real_mosquitto_broker_to_grpc_streaming() -> None:
             received: list[pzem_004t_pb2.ReadingReport] = []
 
             async def _subscribe() -> None:
-                async for reading in servicer.subscribe("*"):
+                async for reading in hub.subscribe("*"):
                     received.append(reading)
                     if len(received) == 2:
                         break
